@@ -1,0 +1,35 @@
+name: Disable other workflows
+
+on:
+  push:
+    paths:
+      - .github/workflows/disable-others.yaml
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  disable:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Disable every workflow except Sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/workflows?per_page=100" \
+            --jq '.workflows[] | "\(.id)\t\(.path)\t\(.state)"' |
+          while IFS=$'\t' read -r id path state; do
+            if [[ "$path" == ".github/workflows/sync.yaml" || "$path" == ".github/workflows/disable-others.yaml" ]]; then
+              echo "Keep: $path"
+              continue
+            fi
+            if [[ "$state" != "active" ]]; then
+              echo "Already disabled ($state): $path"
+              continue
+            fi
+            gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${id}/disable" >/dev/null
+            echo "Disabled: $path"
+          done
