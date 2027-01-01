@@ -510,7 +510,8 @@ jobs:
             exit 1
           fi
           gh release create "$RELEASE_TAG" \
-            dist/* \
+            dist/*.apk \
+            dist/*-SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "$RELEASE_TAG" \
             --generate-notes
