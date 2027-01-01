@@ -369,6 +369,8 @@ jobs:
           done
           printf '%s' "$KEYSTORE" | base64 --decode > android/app/keystore.jks
           chmod 600 android/app/keystore.jks
+          # Flutter 写入 local.properties 时末尾不带换行，先补一个，避免 keyAlias 被拼到上一行。
+          printf '\n' >> android/local.properties
           {
             printf 'keyAlias=%s\n' "$KEY_ALIAS"
             printf 'storePassword=%s\n' "$STORE_PASSWORD"
