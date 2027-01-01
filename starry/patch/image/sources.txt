@@ -1,0 +1,22 @@
+# 0.9.2 图标位图来源，路径相对仓库根目录。
+# 构建时从 https://raw.githubusercontent.com/concord-net/FlClash/v0.9.2/ 下载并覆盖到上游源码。
+# 要换成自己的图片：在本目录按相同相对路径放文件即可（会覆盖这里的下载结果）。
+android/app/src/main/res/mipmap-mdpi/ic_launcher.webp
+android/app/src/main/res/mipmap-mdpi/ic_launcher_round.webp
+android/app/src/main/res/mipmap-hdpi/ic_launcher.webp
+android/app/src/main/res/mipmap-hdpi/ic_launcher_round.webp
+android/app/src/main/res/mipmap-xhdpi/ic_launcher.webp
+android/app/src/main/res/mipmap-xhdpi/ic_launcher_round.webp
+android/app/src/main/res/mipmap-xxhdpi/ic_launcher.webp
+android/app/src/main/res/mipmap-xxhdpi/ic_launcher_round.webp
+android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp
+android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.webp
+android/app/src/main/res/mipmap-xhdpi/ic_banner.png
+android/app/src/main/res/mipmap-television-mdpi/ic_launcher.webp
+android/app/src/main/res/mipmap-television-hdpi/ic_launcher.webp
+android/app/src/main/res/mipmap-television-xhdpi/ic_launcher.webp
+android/app/src/main/res/mipmap-television-xxhdpi/ic_launcher.webp
+android/app/src/main/res/mipmap-television-xxxhdpi/ic_launcher.webp
+android/app/src/main/ic_launcher-playstore.png
+assets/images/icon.png
+assets/images/icon.ico

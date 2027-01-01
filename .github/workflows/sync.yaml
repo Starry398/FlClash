@@ -1,0 +1,486 @@
+name: Sync
+
+on:
+  schedule:
+    - cron: '0 0 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flclash-starry-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: concord-net/FlClash
+  ICON_SOURCE_REPOSITORY: concord-net/FlClash
+  ICON_SOURCE_TAG: v0.9.2
+  CUSTOM_APPLICATION_ID: com.follow.clash.starry
+  GRADLE_OPTS: -Dorg.gradle.vfs.watch=false
+
+jobs:
+  check-release:
+    name: Check upstream stable release
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version_name: ${{ steps.release.outputs.version_name }}
+      should_build: ${{ steps.release.outputs.should_build }}
+
+    steps:
+      - name: Find latest stable upstream release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          RELEASE=$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest")
+          TAG=$(echo "$RELEASE" | jq -er '.tag_name')
+
+          if ! [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream stable release tag: $TAG"
+            exit 1
+          fi
+
+          VERSION_NAME="${TAG#v}"
+
+          echo "Upstream release tag: $TAG"
+          echo "Version name: $VERSION_NAME"
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists in this repository."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $TAG does not exist yet."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build and publish Android ARM64
+    needs: check-release
+    if: needs.check-release.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Get repository default branch
+        id: default-branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          BRANCH=$(gh api "repos/${REPOSITORY}" --jq '.default_branch')
+          if [[ -z "$BRANCH" ]]; then
+            echo "::error::Could not determine repository default branch"
+            exit 1
+          fi
+          echo "Default branch: $BRANCH"
+          echo "name=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout upstream release source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPOSITORY }}
+          ref: ${{ needs.check-release.outputs.tag }}
+          fetch-depth: 0
+          submodules: recursive
+          path: upstream
+
+      - name: Checkout custom files
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.default-branch.outputs.name }}
+          token: ${{ github.token }}
+          path: custom-files
+          sparse-checkout: |
+            starry
+          sparse-checkout-cone-mode: false
+
+      - name: Read upstream toolchain versions
+        id: toolchain
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FILE=".github/workflows/build.yaml"
+          test -f "$FILE" || {
+            echo "::error::Upstream build workflow not found: $FILE"
+            exit 1
+          }
+
+          FLUTTER_VERSION=$(sed -nE "s/^[[:space:]]*FLUTTER_VERSION:[[:space:]]*'?([0-9]+\.[0-9]+\.[0-9]+)'?.*/\1/p" "$FILE" | head -n 1)
+          NDK_VERSION=$(sed -nE "s/^[[:space:]]*NDK_VERSION:[[:space:]]*'?([^'[:space:]#]+)'?.*/\1/p" "$FILE" | head -n 1)
+
+          if [[ -z "$FLUTTER_VERSION" || -z "$NDK_VERSION" ]]; then
+            echo "::error::Failed to parse Flutter or NDK version from upstream build.yaml"
+            exit 1
+          fi
+
+          echo "Flutter version: $FLUTTER_VERSION"
+          echo "NDK version: $NDK_VERSION"
+          echo "flutter_version=$FLUTTER_VERSION" >> "$GITHUB_OUTPUT"
+          echo "ndk_version=$NDK_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Restore 0.9.2 icons and splash
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CUSTOM="../custom-files/starry/patch"
+          RES="android/app/src/main/res"
+
+          test -d "$CUSTOM/xml" || {
+            echo "::error::Missing custom XML directory"
+            exit 1
+          }
+          test -d "$CUSTOM/image" || {
+            echo "::error::Missing custom image directory"
+            exit 1
+          }
+          test -d "$RES" || {
+            echo "::error::Upstream res directory not found"
+            exit 1
+          }
+
+          ICON_SOURCE="https://raw.githubusercontent.com/${ICON_SOURCE_REPOSITORY}/${ICON_SOURCE_TAG}"
+
+          # 1) 从上游 v0.9.2 取回旧的位图图标（应用图标、商店图、应用内图标）
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%%#*}"
+            line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [[ -z "$line" ]] && continue
+            case "$line" in *..*) echo "::error::Unsafe icon path: $line"; exit 1 ;; esac
+            mkdir -p "$(dirname "$line")"
+            curl -fsSL --retry 3 --retry-delay 2 "$ICON_SOURCE/$line" -o "$line"
+            echo "Restored 0.9.2 icon: $line"
+          done < "$CUSTOM/image/sources.txt"
+
+          # 2) starry/patch/image 中实际放入的图片优先覆盖（路径相对仓库根，或相对 res）
+          while IFS= read -r -d '' file; do
+            rel="${file#"$CUSTOM/image/"}"
+            case "$rel" in sources.txt|*.md) continue ;; esac
+            case "$rel" in *..*) echo "::error::Unsafe image path: $rel"; exit 1 ;; esac
+            if [[ "$rel" == android/* || "$rel" == assets/* ]]; then
+              dest="$rel"
+            else
+              dest="$RES/$rel"
+            fi
+            mkdir -p "$(dirname "$dest")"
+            cp -f "$file" "$dest"
+            echo "Restored image: $rel"
+          done < <(find "$CUSTOM/image" -type f -print0)
+
+          # 3) XML 覆盖：starry/patch/xml 的路径镜像到 res 目录
+          while IFS= read -r -d '' file; do
+            rel="${file#"$CUSTOM/xml/"}"
+            case "$rel" in *..*) echo "::error::Unsafe xml path: $rel"; exit 1 ;; esac
+            dest="$RES/$rel"
+            mkdir -p "$(dirname "$dest")"
+            cp -f "$file" "$dest"
+            echo "Restored XML: $rel"
+          done < <(find "$CUSTOM/xml" -type f -print0)
+
+      - name: Apply custom patches
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATCH_DIR="../custom-files/starry/patch"
+          shopt -s nullglob
+          PATCHES=("$PATCH_DIR"/*.patch)
+          if (( ${#PATCHES[@]} == 0 )); then
+            echo "No .patch files found. Skipping custom patches."
+          else
+            for patch in "${PATCHES[@]}"; do
+              echo "Checking patch: $(basename "$patch")"
+              if ! git apply --check "$patch"; then
+                echo "::error::Patch cannot be applied: $(basename "$patch")"
+                exit 1
+              fi
+              git apply "$patch"
+              echo "Applied patch: $(basename "$patch")"
+            done
+          fi
+
+      - name: Allocate next versionCode
+        id: app-version
+        working-directory: upstream
+        shell: bash
+        env:
+          VERSION_NAME: ${{ needs.check-release.outputs.version_name }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_VERSION=$(sed -nE 's/^version:[[:space:]]*([^+[:space:]]+).*/\1/p' pubspec.yaml | head -n 1)
+          if [[ -z "$UPSTREAM_VERSION" ]]; then
+            echo "::error::Could not read upstream version from pubspec.yaml"
+            exit 1
+          fi
+
+          EXPECTED_BASE="${VERSION_NAME%%-*}"
+          UPSTREAM_BASE="${UPSTREAM_VERSION%%-*}"
+          if [[ "$EXPECTED_BASE" != "$UPSTREAM_BASE" ]]; then
+            echo "::error::Version mismatch: requested $VERSION_NAME, upstream pubspec version is $UPSTREAM_VERSION"
+            exit 1
+          fi
+
+          COUNTER="../custom-files/starry/patch/txt/versioncode.txt"
+          test -f "$COUNTER" || {
+            echo "::error::Version counter not found: $COUNTER"
+            exit 1
+          }
+
+          PREVIOUS_CODE=$(tr -d '[:space:]' < "$COUNTER")
+          if ! [[ "$PREVIOUS_CODE" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid versionCode counter: $PREVIOUS_CODE"
+            exit 1
+          fi
+
+          VERSION_CODE=$((10#$PREVIOUS_CODE + 1))
+          if (( VERSION_CODE > 2100000000 )); then
+            echo "::error::Android versionCode exceeds the supported limit"
+            exit 1
+          fi
+
+          sed -i -E "s/^version:.*/version: ${VERSION_NAME}+${VERSION_CODE}/" pubspec.yaml
+
+          echo "Version name: $VERSION_NAME"
+          echo "Upstream version: $UPSTREAM_VERSION"
+          echo "Previous versionCode: $PREVIOUS_CODE"
+          echo "Allocated versionCode: $VERSION_CODE"
+
+          echo "EXPECTED_VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "EXPECTED_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Set custom application ID
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE="android/app/build.gradle.kts"
+          grep -Fq 'applicationId = "com.follow.clash"' "$FILE" || {
+            echo "::error::Expected applicationId was not found. Check upstream Gradle configuration."
+            exit 1
+          }
+          sed -i "s/applicationId = \"com.follow.clash\"/applicationId = \"${CUSTOM_APPLICATION_ID}\"/" "$FILE"
+          grep -F 'applicationId =' "$FILE"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ steps.toolchain.outputs.flutter_version }}
+          cache: true
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ steps.toolchain.outputs.ndk_version }}
+          add-to-path: true
+          link-to-sdk: true
+
+      - name: Install dependencies
+        working-directory: upstream
+        shell: bash
+        run: flutter pub get
+
+      - name: Fetch CA certificates
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f concord/tool/fetch_ca_bundle.sh ]]; then
+            bash concord/tool/fetch_ca_bundle.sh
+          elif [[ -f core/Clash.Meta/component/ca/ca-certificates.crt ]]; then
+            echo "CA bundle already present."
+          else
+            echo "::warning::No CA bundle script found; continuing."
+          fi
+
+      - name: Setup Android signing
+        working-directory: upstream
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE KEY_ALIAS STORE_PASSWORD KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing GitHub Actions secret: $name"
+              exit 1
+            fi
+          done
+          printf '%s' "$KEYSTORE" | base64 --decode > android/app/keystore.jks
+          chmod 600 android/app/keystore.jks
+          {
+            printf 'keyAlias=%s\n' "$KEY_ALIAS"
+            printf 'storePassword=%s\n' "$STORE_PASSWORD"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+          } >> android/local.properties
+          keytool -list \
+            -keystore android/app/keystore.jks \
+            -storepass "$STORE_PASSWORD" \
+            -alias "$KEY_ALIAS" >/dev/null
+
+      - name: Build Android ARM64 release
+        working-directory: upstream
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          dart tool/package.dart android --arch arm64 --env stable --tag "$RELEASE_TAG" -v
+
+      - name: Verify APK
+        working-directory: upstream
+        shell: bash
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          APK_FILES=(dist/*.apk)
+          if (( ${#APK_FILES[@]} != 1 )); then
+            echo "::error::Expected exactly one APK in dist/, found ${#APK_FILES[@]}"
+            exit 1
+          fi
+          APK="${APK_FILES[0]}"
+
+          APKANALYZER=$(find "${ANDROID_SDK_ROOT}/cmdline-tools" \
+            -type f -name apkanalyzer 2>/dev/null | head -n 1 || true)
+          if [[ -z "$APKANALYZER" ]]; then
+            APKANALYZER=$(find "${ANDROID_SDK_ROOT}/build-tools" \
+              -type f -name apkanalyzer 2>/dev/null | head -n 1 || true)
+          fi
+          test -n "$APKANALYZER" || {
+            echo "::error::apkanalyzer not found"
+            exit 1
+          }
+
+          APKSIGNER=$(find "${ANDROID_SDK_ROOT}/build-tools" \
+            -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          test -n "$APKSIGNER" || {
+            echo "::error::apksigner not found"
+            exit 1
+          }
+
+          CODE=$("$APKANALYZER" manifest version-code "$APK")
+          NAME=$("$APKANALYZER" manifest version-name "$APK")
+          APPID=$("$APKANALYZER" manifest application-id "$APK")
+          echo "APK: $APK"
+          echo "applicationId: $APPID"
+          echo "versionName: $NAME"
+          echo "versionCode: $CODE"
+          test "$CODE" = "$EXPECTED_VERSION_CODE" || {
+            echo "::error::Unexpected versionCode in $APK"
+            exit 1
+          }
+          test "$NAME" = "$EXPECTED_VERSION_NAME" || {
+            echo "::error::Unexpected versionName in $APK"
+            exit 1
+          }
+          test "$APPID" = "$CUSTOM_APPLICATION_ID" || {
+            echo "::error::Unexpected applicationId in $APK"
+            exit 1
+          }
+
+          "$APKSIGNER" verify --verbose "$APK"
+
+          EXPECTED_CERT=$(keytool -exportcert \
+            -keystore android/app/keystore.jks \
+            -storepass "$STORE_PASSWORD" \
+            -alias "$KEY_ALIAS" \
+            | sha256sum | awk '{print toupper($1)}')
+
+          CERT_OUTPUT=$("$APKSIGNER" verify --print-certs "$APK" 2>&1)
+          printf '%s\n' "$CERT_OUTPUT"
+          ACTUAL_CERT=$(printf '%s\n' "$CERT_OUTPUT" \
+            | sed -nE 's/.*certificate SHA-256 digest:[[:space:]]*//Ip' \
+            | head -n 1 \
+            | tr -d ':\r[:space:]' \
+            | tr '[:lower:]' '[:upper:]')
+          if [[ -z "$ACTUAL_CERT" || "$ACTUAL_CERT" != "$EXPECTED_CERT" ]]; then
+            echo "::error::APK signing certificate does not match the configured keystore"
+            exit 1
+          fi
+          echo "Signature verified: $APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-Android-ARM64-${{ needs.check-release.outputs.tag }}
+          path: upstream/dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save allocated versionCode
+        working-directory: custom-files
+        shell: bash
+        env:
+          NEW_VERSION_CODE: ${{ steps.app-version.outputs.version_code }}
+          DEFAULT_BRANCH: ${{ steps.default-branch.outputs.name }}
+        run: |
+          set -euo pipefail
+          FILE="starry/patch/txt/versioncode.txt"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          printf '%s\n' "$NEW_VERSION_CODE" > "$FILE"
+          git add "$FILE"
+          if git diff --cached --quiet; then
+            echo "::error::Counter file did not change"
+            exit 1
+          fi
+          git commit -m "chore: update versionCode to $NEW_VERSION_CODE"
+          git push origin "HEAD:${DEFAULT_BRANCH}"
+
+      - name: Publish GitHub Release
+        working-directory: upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release already exists: $RELEASE_TAG"
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" \
+            dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$RELEASE_TAG" \
+            --generate-notes
